@@ -20,7 +20,10 @@ def update_job(job_id: str, status: JobStatus, progress: int, stage: str, error:
 
 @celery.task(bind=True, max_retries=2)
 def process_video(self, video_id: str, job_id: str, count: int, min_duration: int, max_duration: int, aspect: str, language: str | None = None):
-    asyncio.run(_process(video_id, job_id, count, min_duration, max_duration, aspect, language))
+    try:
+        asyncio.run(_process(video_id, job_id, count, min_duration, max_duration, aspect, language))
+    except Exception as exc:
+        raise self.retry(exc=exc, countdown=5 * (self.request.retries + 1))
 
 
 async def _process(video_id: str, job_id: str, count: int, min_duration: int, max_duration: int, aspect: str, language: str | None = None):
@@ -68,8 +71,10 @@ async def _process(video_id: str, job_id: str, count: int, min_duration: int, ma
         for clip in sorted(candidates, key=lambda c: c.viral_potential * 0.6 + c.context_score * 0.4, reverse=True):
             if clip.start_time >= clip.end_time or clip.end_time > duration or not min_duration <= clip.end_time - clip.start_time <= max_duration:
                 continue
-            if any(abs(clip.start_time - prior.start_time) < 3 for prior in valid):
+            if any((min(clip.end_time, prior.end_time) - max(clip.start_time, prior.start_time)) / min(clip.end_time - clip.start_time, prior.end_time - prior.start_time) > 0.7 for prior in valid):
                 continue
+            clip.transcript = " ".join(s["text"] for s in segments if s["end"] > clip.start_time and s["start"] < clip.end_time)
+            clip.speech_language = info.language or clip.speech_language
             valid.append(clip)
             if len(valid) == count:
                 break
@@ -81,22 +86,7 @@ async def _process(video_id: str, job_id: str, count: int, min_duration: int, ma
             db.add_all(clips); db.commit()
             clip_ids = [c.id for c in clips]
         update_job(job_id, JobStatus.rendering, 70, "rendering")
-        with SessionLocal() as db:
-            clips = db.query(Clip).filter(Clip.id.in_(clip_ids)).all()
-            segs = [{"start": s.start, "end": s.end, "text": s.text} for s in db.query(TranscriptSegment).filter_by(video_id=video_id).all()]
-            for index, clip in enumerate(clips, 1):
-                if is_cancelled(job_id):
-                    return
-                target = media_dir(video_id) / f"clip-{clip.id}.mp4"
-                caption = None
-                if clip.caption_enabled:
-                    caption = media_dir(video_id) / f"clip-{clip.id}.srt"
-                    write_srt(segs, clip.start_time, clip.end_time, caption)
-                await render_clip(source, target, clip.start_time, clip.end_time, aspect, caption)
-                clip.file_path = str(target)
-                db.commit()
-                update_job(job_id, JobStatus.rendering, 70 + int(index / len(clips) * 29), f"rendered {index}/{len(clips)}")
-        update_job(job_id, JobStatus.completed, 100, "completed")
+        render_video.delay(video_id, job_id, clip_ids, aspect)
     except Exception as exc:
         if not is_cancelled(job_id):
             update_job(job_id, JobStatus.failed, 0, "failed", str(exc)[:2000])
@@ -109,9 +99,31 @@ def is_cancelled(job_id: str) -> bool:
         return not job or job.status == JobStatus.cancelled
 
 
-@celery.task
-def render_video(*args, **kwargs):
-    return process_video(*args, **kwargs)
+@celery.task(bind=True, max_retries=2)
+def render_video(self, video_id: str, job_id: str, clip_ids: list[str], aspect: str):
+    try:
+        with SessionLocal() as db:
+            video = db.get(Video, video_id)
+            source = Path(video.filename)
+            clips = db.query(Clip).filter(Clip.id.in_(clip_ids)).all()
+            segments = [{"start": s.start, "end": s.end, "text": s.text} for s in db.query(TranscriptSegment).filter_by(video_id=video_id).all()]
+        for index, clip in enumerate(clips, 1):
+            if is_cancelled(job_id):
+                return
+            target = media_dir(video_id) / f"clip-{clip.id}.mp4"
+            caption = None
+            if clip.caption_enabled:
+                caption = media_dir(video_id) / f"clip-{clip.id}.srt"
+                write_srt(segments, clip.start_time, clip.end_time, caption)
+            asyncio.run(render_clip(source, target, clip.start_time, clip.end_time, aspect, caption))
+            with SessionLocal() as db:
+                stored_clip = db.get(Clip, clip.id); stored_clip.file_path = str(target); db.commit()
+            update_job(job_id, JobStatus.rendering, 70 + int(index / len(clips) * 29), f"rendered {index}/{len(clips)}")
+        update_job(job_id, JobStatus.completed, 100, "completed")
+    except Exception as exc:
+        if not is_cancelled(job_id):
+            update_job(job_id, JobStatus.failed, 0, "failed", str(exc)[:2000])
+        raise self.retry(exc=exc, countdown=5 * (self.request.retries + 1))
 
 
 @celery.task(bind=True, max_retries=2)
@@ -124,6 +136,7 @@ def rerender_clip_task(self, clip_id: str, job_id: str, aspect: str, captions: b
             source = Path(db.get(Video, clip.video_id).filename)
             segments = [{"start": x.start, "end": x.end, "text": x.text} for x in db.query(TranscriptSegment).filter_by(video_id=clip.video_id).all()]
             video_id, start, end = clip.video_id, clip.start_time, clip.end_time
+            captions = captions and clip.caption_enabled
             target = media_dir(video_id) / f"clip-{clip.id}.mp4"
         update_job(job_id, JobStatus.rendering, 30, "rendering")
         subtitle = None
@@ -136,7 +149,7 @@ def rerender_clip_task(self, clip_id: str, job_id: str, aspect: str, captions: b
         update_job(job_id, JobStatus.completed, 100, "completed")
     except Exception as exc:
         update_job(job_id, JobStatus.failed, 0, "failed", str(exc)[:2000])
-        raise
+        raise self.retry(exc=exc, countdown=5 * (self.request.retries + 1))
 
 
 @celery.task(bind=True, max_retries=2)
@@ -158,8 +171,8 @@ def export_clips_task(self, export_id: str):
                     bundle.write(path, arcname=f"{Path(title).name[:80]}.mp4")
         with SessionLocal() as db:
             export = db.get(Export, export_id); export.archive_path = str(archive); export.status = "completed"; db.commit()
-    except Exception:
+    except Exception as exc:
         with SessionLocal() as db:
             export = db.get(Export, export_id)
             if export: export.status = "failed"; db.commit()
-        raise
+        raise self.retry(exc=exc, countdown=5 * (self.request.retries + 1))

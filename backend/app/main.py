@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.db import get_db
 from app.models import Clip, Export, JobStatus, ProcessingJob, TranscriptSegment, Video
-from app.schemas import RenderRequest, VideoCreate
+from app.schemas import ClipUpdate, RenderRequest, VideoCreate
 from app.services.media import media_dir, validate_public_url
 from app.workers.tasks import export_clips_task, process_video, rerender_clip_task
 
@@ -143,11 +143,11 @@ def download_clip(clip_id: str, db: Session = Depends(get_db)):
 
 
 @app.patch("/api/v1/clips/{clip_id}")
-def update_clip(clip_id: str, body: dict, db: Session = Depends(get_db)):
+def update_clip(clip_id: str, body: ClipUpdate, db: Session = Depends(get_db)):
     clip = db.get(Clip, clip_id)
     if not clip: raise HTTPException(404, detail="Clip not found")
-    for field in ("title", "hook", "caption_enabled"):
-        if field in body: setattr(clip, field, body[field])
+    for field, value in body.model_dump(exclude_unset=True).items():
+        setattr(clip, field, value)
     db.commit()
     return {"id": clip.id, "title": clip.title, "hook": clip.hook, "caption_enabled": clip.caption_enabled}
 

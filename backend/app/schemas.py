@@ -31,3 +31,9 @@ class ClipCandidateResponse(BaseModel):
 class RenderRequest(BaseModel):
     aspect_ratio: str = Field(default="9:16", pattern=r"^(9:16|16:9|1:1)$")
     captions: bool = True
+
+
+class ClipUpdate(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    hook: str | None = Field(default=None, max_length=1000)
+    caption_enabled: bool | None = None
