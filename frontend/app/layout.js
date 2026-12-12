@@ -1,4 +1,5 @@
 import './styles.css';
+import './options.css';
 
 export const metadata = { title: 'ClipForge AI', description: 'Turn authorized videos into short clips' };
 

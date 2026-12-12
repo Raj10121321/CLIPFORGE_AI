@@ -19,11 +19,11 @@ def update_job(job_id: str, status: JobStatus, progress: int, stage: str, error:
 
 
 @celery.task(bind=True, max_retries=2)
-def process_video(self, video_id: str, job_id: str, count: int, min_duration: int, max_duration: int, aspect: str):
-    asyncio.run(_process(video_id, job_id, count, min_duration, max_duration, aspect))
+def process_video(self, video_id: str, job_id: str, count: int, min_duration: int, max_duration: int, aspect: str, language: str | None = None):
+    asyncio.run(_process(video_id, job_id, count, min_duration, max_duration, aspect, language))
 
 
-async def _process(video_id: str, job_id: str, count: int, min_duration: int, max_duration: int, aspect: str):
+async def _process(video_id: str, job_id: str, count: int, min_duration: int, max_duration: int, aspect: str, language: str | None = None):
     with SessionLocal() as db:
         video = db.get(Video, video_id)
         if not video:
@@ -49,7 +49,7 @@ async def _process(video_id: str, job_id: str, count: int, min_duration: int, ma
         from faster_whisper import WhisperModel
         config = get_settings()
         model = WhisperModel(config.whisper_model, device=config.whisper_device, compute_type=config.whisper_compute_type)
-        segments_iter, info = model.transcribe(str(audio), beam_size=5, vad_filter=True)
+        segments_iter, info = model.transcribe(str(audio), beam_size=5, vad_filter=True, language=language)
         segments = [{"start": float(x.start), "end": float(x.end), "text": x.text.strip()} for x in segments_iter]
         with SessionLocal() as db:
             db.query(TranscriptSegment).filter_by(video_id=video_id).delete()

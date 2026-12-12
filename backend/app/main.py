@@ -1,7 +1,6 @@
 import asyncio
 import json
 import logging
-import zipfile
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
@@ -11,10 +10,10 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.db import get_db
-from app.models import Clip, JobStatus, ProcessingJob, TranscriptSegment, Video
-from app.schemas import VideoCreate
+from app.models import Clip, Export, JobStatus, ProcessingJob, TranscriptSegment, Video
+from app.schemas import RenderRequest, VideoCreate
 from app.services.media import media_dir, validate_public_url
-from app.workers.tasks import process_video
+from app.workers.tasks import export_clips_task, process_video, rerender_clip_task
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 log = logging.getLogger("clipforge")
@@ -39,7 +38,7 @@ def health(db: Session = Depends(get_db)):
 def create_job(db: Session, video: Video, options: dict):
     job = ProcessingJob(video_id=video.id)
     db.add(job); db.commit(); db.refresh(job)
-    process_video.delay(video.id, job.id, options["clip_count"], options["min_duration"], options["max_duration"], options["aspect_ratio"])
+    process_video.delay(video.id, job.id, options["clip_count"], options["min_duration"], options["max_duration"], options["aspect_ratio"], options.get("language"))
     return job
 
 
@@ -58,7 +57,7 @@ def submit_video(body: VideoCreate, db: Session = Depends(get_db)):
 
 
 @app.post("/api/v1/videos/upload", status_code=202)
-async def upload_video(file: UploadFile = File(...), clip_count: int = 5, min_duration: int = 15, max_duration: int = 60, aspect_ratio: str = "9:16", db: Session = Depends(get_db)):
+async def upload_video(file: UploadFile = File(...), clip_count: int = 5, min_duration: int = 15, max_duration: int = 60, aspect_ratio: str = "9:16", language: str | None = None, db: Session = Depends(get_db)):
     if clip_count < 1 or clip_count > 20 or min_duration < 5 or min_duration > max_duration or aspect_ratio not in {"9:16", "16:9", "1:1"}:
         raise HTTPException(422, detail={"code": "invalid_options", "message": "Invalid clip options"})
     suffix = Path(file.filename or "video.mp4").suffix.lower()
@@ -80,7 +79,7 @@ async def upload_video(file: UploadFile = File(...), clip_count: int = 5, min_du
         db.delete(video); db.commit()
         raise
     video.filename = str(target); db.commit()
-    options = {"clip_count": clip_count, "min_duration": min_duration, "max_duration": max_duration, "aspect_ratio": aspect_ratio}
+    options = {"clip_count": clip_count, "min_duration": min_duration, "max_duration": max_duration, "aspect_ratio": aspect_ratio, "language": language or None}
     job = create_job(db, video, options)
     return {"video": {"id": video.id, "filename": file.filename}, "job": serialize_job(job)}
 
@@ -154,13 +153,13 @@ def update_clip(clip_id: str, body: dict, db: Session = Depends(get_db)):
 
 
 @app.post("/api/v1/clips/{clip_id}/render", status_code=202)
-def rerender_clip(clip_id: str, db: Session = Depends(get_db)):
+def rerender_clip(clip_id: str, body: RenderRequest, db: Session = Depends(get_db)):
     clip = db.get(Clip, clip_id)
     if not clip: raise HTTPException(404, detail="Clip not found")
     video = db.get(Video, clip.video_id)
     job = ProcessingJob(video_id=video.id, status=JobStatus.queued, stage="queued")
     db.add(job); db.commit(); db.refresh(job)
-    process_video.delay(video.id, job.id, 5, int(clip.end_time - clip.start_time), int(clip.end_time - clip.start_time), "9:16")
+    rerender_clip_task.delay(clip.id, job.id, body.aspect_ratio, body.captions)
     return serialize_job(job)
 
 
@@ -168,11 +167,24 @@ def rerender_clip(clip_id: str, db: Session = Depends(get_db)):
 def export_video(video_id: str, db: Session = Depends(get_db)):
     video = db.get(Video, video_id)
     if not video: raise HTTPException(404, detail="Video not found")
-    ready = db.query(Clip).filter(Clip.video_id == video_id, Clip.file_path.is_not(None)).all()
-    if not ready: raise HTTPException(409, detail={"code": "clips_not_ready", "message": "There are no rendered clips to export"})
-    archive = media_dir(video_id) / "clips-export.zip"
-    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
-        for clip in ready:
-            path = Path(clip.file_path)
-            if path.is_file(): bundle.write(path, arcname=f"{clip.title[:80]}.mp4")
-    return FileResponse(archive, media_type="application/zip", filename="clipforge-export.zip")
+    if not db.query(Clip).filter(Clip.video_id == video_id, Clip.file_path.is_not(None)).count():
+        raise HTTPException(409, detail={"code": "clips_not_ready", "message": "There are no rendered clips to export"})
+    export = Export(video_id=video_id)
+    db.add(export); db.commit(); db.refresh(export)
+    export_clips_task.delay(export.id)
+    return {"id": export.id, "status": export.status, "status_url": f"/api/v1/exports/{export.id}"}
+
+
+@app.get("/api/v1/exports/{export_id}")
+def get_export(export_id: str, db: Session = Depends(get_db)):
+    export = db.get(Export, export_id)
+    if not export: raise HTTPException(404, detail="Export not found")
+    return {"id": export.id, "status": export.status, "download_url": f"/api/v1/exports/{export.id}/download" if export.archive_path else None}
+
+
+@app.get("/api/v1/exports/{export_id}/download")
+def download_export(export_id: str, db: Session = Depends(get_db)):
+    export = db.get(Export, export_id)
+    if not export or not export.archive_path or not Path(export.archive_path).is_file():
+        raise HTTPException(404, detail="Export is not ready")
+    return FileResponse(export.archive_path, media_type="application/zip", filename="clipforge-export.zip")

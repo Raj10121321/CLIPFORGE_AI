@@ -33,8 +33,10 @@ services:
       DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://clipforge:clipforge@postgres:5432/clipforge}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       MEDIA_ROOT: /data/media
+      HF_HOME: /data/models
     volumes:
       - media_data:/data/media
+      - model_cache:/data/models
     ports: ["8000:8000"]
     depends_on:
       postgres: {condition: service_healthy}
@@ -55,8 +57,10 @@ services:
       DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://clipforge:clipforge@postgres:5432/clipforge}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       MEDIA_ROOT: /data/media
+      HF_HOME: /data/models
     volumes:
       - media_data:/data/media
+      - model_cache:/data/models
     depends_on:
       postgres: {condition: service_healthy}
       redis: {condition: service_healthy}
@@ -92,3 +96,4 @@ volumes:
   postgres_data:
   redis_data:
   media_data:
+  model_cache:
